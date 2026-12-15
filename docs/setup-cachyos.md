@@ -74,6 +74,8 @@ PipeWire audio devices. Do not expose port `8765` to the network.
 
 ## 4. CLI Flags
 
+> **Simulated Guitar Replay (`run_inprocess_session.py` / `start_cyberjam.sh`):** Pass `--wav dummy_guitar.wav` (optionally with `--demo`) to loop a WAV file as simulated live guitar input without a hardware interface.
+
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--list-devices` | `False` | Print available `sounddevice` input/output devices and exit |
