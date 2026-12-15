@@ -197,7 +197,9 @@ def _resolve_device(query: str, need_input: bool) -> int | None:
 
 
 class InProcessCyberJamSession:
-    def __init__(self) -> None:
+    def __init__(self, wav_path: str = "") -> None:
+        self._wav_path = wav_path
+        self._wav_thread: threading.Thread | None = None
         self.config = SessionConfig()
         self.config.sample_rate = SAMPLE_RATE
         self.config.block_size = BLOCK_SIZE
@@ -397,9 +399,12 @@ class InProcessCyberJamSession:
         so capture and playback are opened independently and the input callback
         writes each block to every active output stream.
         """
-        in_idx = _resolve_device(input_device, need_input=True)
-        if in_idx is None:
-            raise RuntimeError(f"no input device matching {input_device!r}")
+        if not self._wav_path:
+            in_idx = _resolve_device(input_device, need_input=True)
+            if in_idx is None:
+                raise RuntimeError(f"no input device matching {input_device!r}")
+        else:
+            in_idx = None
 
         self._out_streams = []
         for dev in output_devices:
@@ -429,9 +434,22 @@ class InProcessCyberJamSession:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Monitor output %r unavailable: %s", dev, exc)
 
-        if not self._out_streams:
+        if not self._out_streams and not self._wav_path:
             raise RuntimeError("no output device could be opened")
 
+        if self._wav_path:
+            self._monitor_names = [name for name, _ in self._out_streams]
+            self._capture_name = f"WAV:{os.path.basename(self._wav_path)}"
+            self._wav_thread = threading.Thread(
+                target=self._wav_feed_loop,
+                name="WavFeed",
+                daemon=True,
+            )
+            self._wav_thread.start()
+            logger.info("Simulated guitar input active: %s (looping)", self._wav_path)
+            return
+
+        assert in_idx is not None
         in_name = sd.query_devices(in_idx)["name"]
         in_block, in_latency = self._stream_settings(in_name)
         self._in_stream = sd.InputStream(
@@ -501,6 +519,47 @@ class InProcessCyberJamSession:
         else:
             mono = indata[:, 0] if indata.ndim > 1 else indata
         self.dsp.feed_audio(np.ascontiguousarray(mono, dtype=np.float32))
+
+    def _wav_feed_loop(self) -> None:
+        """Loop a WAV file at real-time block cadence into _input_callback."""
+        import soundfile as sf
+
+        data, wav_sr = sf.read(self._wav_path, dtype="float32", always_2d=True)
+        if wav_sr != SAMPLE_RATE:
+            import soxr
+
+            data = soxr.resample(data, wav_sr, SAMPLE_RATE).astype(np.float32)
+
+        if data.shape[1] == 1:
+            data = np.repeat(data, 2, axis=1)
+        elif data.shape[1] > 2:
+            data = data[:, :2]
+
+        total = data.shape[0]
+        if total < BLOCK_SIZE:
+            logger.warning("WAV file %s is shorter than BLOCK_SIZE (%d).", self._wav_path, BLOCK_SIZE)
+            return
+
+        pos = 0
+        block_sec = BLOCK_SIZE / SAMPLE_RATE
+        next_t = time.perf_counter()
+        while not self._synth_stop.is_set():
+            end = pos + BLOCK_SIZE
+            if end <= total:
+                chunk = data[pos:end]
+                pos = end if end < total else 0
+            else:
+                rem = end - total
+                chunk = np.vstack((data[pos:], data[:rem]))
+                pos = rem
+
+            self._input_callback(chunk, BLOCK_SIZE, None, None)
+            next_t += block_sec
+            sleep_for = next_t - time.perf_counter()
+            if sleep_for > 0:
+                self._synth_stop.wait(timeout=sleep_for)
+            else:
+                next_t = time.perf_counter()
 
     def _passthrough_loop(self) -> None:
         """Write queued guitar blocks to every monitor output off the audio thread."""
@@ -1120,6 +1179,11 @@ def _parse_args() -> "argparse.Namespace":
         help="Disable software guitar monitoring (use when the interface's Direct Monitor is on).",
     )
     parser.add_argument(
+        "--wav",
+        default="",
+        help="Loop a WAV file (e.g. dummy_guitar.wav) as simulated live guitar input.",
+    )
+    parser.add_argument(
         "--list-drum-kits",
         action="store_true",
         help="List the kits available in the soundfont and exit.",
@@ -1188,7 +1252,11 @@ def main() -> None:
     if DEMO_MODE:
         logger.info("Demo mode: capture %d bars, then lock BPM + key.", DEMO_BARS)
 
-    session = InProcessCyberJamSession()
+    if args.wav and not os.path.isfile(args.wav):
+        logger.error("WAV input file not found: %s", args.wav)
+        sys.exit(2)
+
+    session = InProcessCyberJamSession(wav_path=args.wav)
     try:
         asyncio.run(session.async_main())
     except KeyboardInterrupt:
